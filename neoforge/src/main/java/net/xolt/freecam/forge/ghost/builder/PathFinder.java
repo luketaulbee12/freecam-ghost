@@ -39,6 +39,9 @@ final class PathFinder {
      * Set by the builder around a search; main thread only.
      */
     static Set<BlockPos> breakable = Set.of();
+    /** Longest drop allowed. 3 is free; the auto-builder raises it (at a big cost) when we have the health to take a
+     *  little fall damage - the only way down from e.g. a porch roof once the scaffolding is gone. */
+    static int maxDrop = 3;
 
     /** One step of a path: where the feet end up and how we get there. */
     record Step(BlockPos pos, Kind kind) {}
@@ -232,13 +235,13 @@ final class PathFinder {
                     out.add(new Move(flat, 1.2, Kind.WALK, false, node.used)); // step onto a ladder (e.g. down a hole)
                 } else if (!diag) {
                     boolean dropped = false;
-                    for (int drop = 1; drop <= 3; drop++) {
+                    for (int drop = 1; drop <= maxDrop; drop++) {
                         BlockPos down = flat.below(drop);
                         if (!passable(level, down)) {
                             break;
                         }
                         if (standable(level, down)) {
-                            out.add(new Move(down, 1.0 + drop * 0.5, Kind.WALK, false, node.used));
+                            out.add(new Move(down, 1.0 + drop * 0.5 + (drop > 3 ? 25.0 * (drop - 3) : 0.0), Kind.WALK, false, node.used));
                             dropped = true;
                             break;
                         }
@@ -296,7 +299,9 @@ final class PathFinder {
             return false; // you can't stand on top of a ladder or a door
         }
         VoxelShape shape = below.getCollisionShape(level, feet.below());
-        if (shape.isEmpty() || shape.max(Direction.Axis.Y) < 0.8) {
+        // Bottom slabs, beds, chests...: we stand half a block up but still in this cell. Carpets, snow layers and
+        // bottom trapdoors are thinner - the feet would be in the block itself.
+        if (shape.isEmpty() || shape.max(Direction.Axis.Y) < 0.5) {
             // Allow standing in shallow water on top of something solid.
             return level.getFluidState(feet).is(FluidTags.WATER) && !level.getBlockState(feet.below()).isAir();
         }

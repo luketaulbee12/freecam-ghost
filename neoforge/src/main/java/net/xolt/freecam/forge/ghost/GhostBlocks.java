@@ -159,6 +159,7 @@ public final class GhostBlocks {
 
     @SubscribeEvent
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
+        flushAutoClear();
         dropSession();
         Blueprints.unload();
     }
@@ -300,25 +301,54 @@ public final class GhostBlocks {
 
     // ------------------------------------------------------------------ outside freecam
 
-    /** Drops blueprint entries the real world now satisfies. */
+    /** How many blueprint entries autoClear checks per call (every 10 ticks), so huge blueprints stay cheap. */
+    private static final int CLEAR_BATCH = 2000;
+    private static final long SAVE_EVERY_MS = 30_000;
+    private static final Map<Blueprints.Blueprint, List<BlockPos>> clearQueue = new java.util.WeakHashMap<>();
+    private static final Map<Blueprints.Blueprint, Integer> clearCursor = new java.util.WeakHashMap<>();
+    private static final Map<Blueprints.Blueprint, Long> dirtySince = new java.util.WeakHashMap<>();
+
+    /**
+     * Drops blueprint entries the real world now satisfies - a batch at a time, cycling through the blueprint
+     * (a full pass over a 1.6M-block blueprint every tick froze the game), and saving at most every 30 s.
+     */
     private static void autoClear(ClientLevel level) {
+        long now = System.currentTimeMillis();
         for (Blueprints.Blueprint bp : Blueprints.all()) {
-            boolean changed = false;
-            Iterator<Map.Entry<BlockPos, BlockState>> it = bp.blocks.entrySet().iterator();
-            while (it.hasNext()) {
-                Map.Entry<BlockPos, BlockState> e = it.next();
-                if (!level.isLoaded(e.getKey())) {
+            List<BlockPos> queue = clearQueue.get(bp);
+            int cursor = clearCursor.getOrDefault(bp, 0);
+            if (queue == null || cursor >= queue.size()) {
+                queue = new ArrayList<>(bp.blocks.keySet());
+                clearQueue.put(bp, queue);
+                cursor = 0;
+            }
+            int end = Math.min(queue.size(), cursor + CLEAR_BATCH);
+            for (; cursor < end; cursor++) {
+                BlockPos p = queue.get(cursor);
+                BlockState want = bp.blocks.get(p);
+                if (want == null || !level.isLoaded(p)) {
                     continue;
                 }
-                if (isSatisfied(level.getBlockState(e.getKey()), e.getValue())) {
-                    it.remove();
-                    changed = true;
+                if (isSatisfied(level.getBlockState(p), want)) {
+                    bp.blocks.remove(p);
+                    dirtySince.putIfAbsent(bp, now);
                 }
             }
-            if (changed) {
+            clearCursor.put(bp, cursor);
+            Long since = dirtySince.get(bp);
+            if (since != null && now - since >= SAVE_EVERY_MS) {
                 Blueprints.save(bp);
+                dirtySince.remove(bp);
             }
         }
+    }
+
+    /** Save anything autoClear changed (called when leaving the world). */
+    static void flushAutoClear() {
+        for (Blueprints.Blueprint bp : new ArrayList<>(dirtySince.keySet())) {
+            Blueprints.save(bp);
+        }
+        dirtySince.clear();
     }
 
     /** True if the real block already matches what the blueprint wants there. */

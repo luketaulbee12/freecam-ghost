@@ -41,6 +41,7 @@
   "msg.freecam.buildDone": "Auto-build finished",
   "msg.freecam.buildMissing": "Missing items: %s",
   "msg.freecam.buildUnreachable": "%s blocks couldn't be reached or supported (still in the blueprint)",
+  "msg.freecam.buildRestock": "Out of a block - going to a supply chest",
   "msg.freecam.buildScaffoldLeft": "%s scaffold dirt blocks were left in place (removing them would break the build, or they were unreachable)",
   "key.freecam.ghostMenu": "Blueprint Menu",
   "gui.freecam.blueprints": "Blueprints",

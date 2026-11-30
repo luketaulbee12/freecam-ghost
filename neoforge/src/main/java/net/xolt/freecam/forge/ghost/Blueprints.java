@@ -33,6 +33,12 @@ public final class Blueprints {
         private boolean visible = true;
         private Path file;
         private long loadedAt = System.currentTimeMillis();
+        private int version;
+
+        /** Bumped whenever the blueprint is saved or reloaded (caches such as the ghost renderer's key on it). */
+        public int version() {
+            return version;
+        }
 
         public String name() {
             return name;
@@ -121,6 +127,7 @@ public final class Blueprints {
                             if (fresh != null) {
                                 b.blocks.clear();
                                 b.blocks.putAll(fresh.blocks);
+                                b.version++;
                                 b.loadedAt = fresh.loadedAt;
                             }
                         }
@@ -176,6 +183,24 @@ public final class Blueprints {
         }
         save(bp);
         writeActiveName();
+        return bp;
+    }
+
+    /** A new blueprint named {@code name} (made unique) holding {@code blocks}; saved and made active. */
+    public static Blueprint importBlueprint(String name, Map<BlockPos, BlockState> blocks) {
+        String base = name.isBlank() ? "Imported" : name;
+        String unique = base;
+        for (int k = 2; find(unique) != null; k++) {
+            unique = base + " " + k;
+        }
+        Blueprint bp = new Blueprint();
+        bp.name = unique;
+        bp.file = fileFor(unique);
+        bp.blocks.putAll(blocks);
+        list.add(bp);
+        list.sort(Comparator.comparing(b2 -> b2.name.toLowerCase()));
+        save(bp);
+        setActive(bp);
         return bp;
     }
 
@@ -235,6 +260,7 @@ public final class Blueprints {
         }
         try {
             Files.createDirectories(dir);
+            bp.version++;
             CompoundTag root = GhostStorage.encode(bp.blocks);
             root.putString("name", bp.name);
             root.putBoolean("visible", bp.visible);

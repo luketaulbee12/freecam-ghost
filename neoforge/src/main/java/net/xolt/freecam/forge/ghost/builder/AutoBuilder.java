@@ -13,6 +13,7 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.Pose;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.item.Item;
@@ -38,6 +39,7 @@ import net.xolt.freecam.Freecam;
 import net.xolt.freecam.forge.ghost.Blueprints;
 import net.xolt.freecam.forge.ghost.GhostBlocks;
 import net.xolt.freecam.forge.ghost.GhostRenderer;
+import net.xolt.freecam.forge.ghost.plan.BuildIndex;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayDeque;
@@ -70,7 +72,7 @@ public final class AutoBuilder {
     private static final int BREAK_TIMEOUT = 20 * 30;
     private static final int SUPPORT_SEARCH = 6;
 
-    private enum Phase { PLAN, WALK, SETTLE, PLACE, VERIFY, BREAK }
+    private enum Phase { PLAN, WALK, SETTLE, PLACE, VERIFY, BREAK, RESTOCK }
 
     private record Task(BlockPos pos, BlockState target, boolean dig, boolean scaffold) {}
 
@@ -96,6 +98,15 @@ public final class AutoBuilder {
     private static int stuckTicks;
     private static int stuckStrikes;
     private static int lastHurtTime;
+    /** A deliberate drop of more than 3 blocks is under way until this tick: its fall damage doesn't stop us. */
+    private static int fallOkUntil = -1;
+    /** fallDistance on the previous tick (it's reset in the same tick the landing damage comes in). */
+    private static float lastFall;
+    /** The dropped item we're walking over to pick up (scaffold dirt we broke, blueprint blocks we mined). */
+    @Nullable private static ItemEntity pickup;
+    private static final Set<Integer> ignoredDrops = new HashSet<>();
+    /** Tick of the last trip to a supply chest for scaffold dirt alone. */
+    private static int lastDirtRestock = -100_000;
     private static int lastDoorClick = -100;
     private static int lastClickTick = -100;
     private static int lastProgressTick;
@@ -119,6 +130,255 @@ public final class AutoBuilder {
     private static int retryRounds;
 
     @Nullable private static PlacementPlanner.Plan placePlan;
+
+    /** The blueprint indexed by section with cached statuses (see LiveIndex / BuildIndex). */
+    @Nullable private static LiveIndex live;
+    @Nullable private static BuildIndex.Classifier liveCls;
+    private static final int PLACE_DIG = BuildIndex.mask(BuildIndex.PLACE, BuildIndex.DIG);
+    private static final int PENDING = BuildIndex.mask(BuildIndex.PLACE, BuildIndex.DIG, BuildIndex.WAIT);
+
+    private static final LiveIndex.Rules RULES = new LiveIndex.Rules() {
+        @Override
+        public Boolean classify(ClientLevel level, BlockPos pos, BlockState target) {
+            return AutoBuilder.classify(level, pos, target);
+        }
+
+        @Override
+        public boolean ready(ClientLevel level, BlockPos pos, BlockState target) {
+            return AutoBuilder.ready(level, pos, target) || GhostBlocks.needsToggle(level.getBlockState(pos), target);
+        }
+
+        @Override
+        public boolean unbreakable(ClientLevel level, BlockPos pos) {
+            return level.getBlockState(pos).getDestroySpeed(level, pos) < 0;
+        }
+    };
+
+    /** Highest reachable scaffold block with no unfinished blueprint work within 6 blocks of it, or null. */
+    @Nullable
+    private static Task eagerScaffoldCleanup(ClientLevel level, LocalPlayer player) {
+        if (live == null || scaffolds.isEmpty() || !supportQueue.isEmpty()) {
+            return null;
+        }
+        Vec3 eye = player.getEyePosition();
+        double r = reach(player) - 0.4;
+        BlockPos feet = BlockPos.containing(player.getX(), player.getY() + 0.5, player.getZ());
+        BlockPos best = null;
+        for (BlockPos sp : scaffolds) {
+            if (skipped.containsKey(sp) || !level.getBlockState(sp).is(Blocks.DIRT) || eye.distanceTo(Vec3.atCenterOf(sp)) > r) {
+                continue;
+            }
+            if (sp.equals(feet.below()) && !PathFinder.standable(level, sp)) {
+                continue; // standing on it with nothing under it to drop onto
+            }
+            final boolean[] busy = {false};
+            live.idx.forEachNear(sp.getX(), sp.getY(), sp.getZ(), 6, PENDING, i -> busy[0] = true);
+            if (busy[0] || removalBreaksBuild(level, sp)) {
+                continue;
+            }
+            if (best == null || sp.getY() > best.getY()) {
+                best = sp;
+            }
+        }
+        return best == null ? null : new Task(best, Blocks.AIR.defaultBlockState(), true, true);
+    }
+
+    private static boolean isPickupTask(@Nullable Task t) {
+        return t != null && pickup != null && t.pos().equals(pickup.blockPosition()) && t.target().isAir() && !t.dig();
+    }
+
+    /** Nearest item on the ground nearby that is scaffold dirt or something the build uses, if we have room for it. */
+    @Nullable
+    private static Task pickupTask(ClientLevel level, LocalPlayer player) {
+        if (creative || bp == null) {
+            return null;
+        }
+        Inventory inv = player.getInventory();
+        ItemEntity best = null;
+        for (ItemEntity e : level.getEntitiesOfClass(ItemEntity.class, player.getBoundingBox().inflate(10, 5, 10))) {
+            if (!e.isAlive() || ignoredDrops.contains(e.getId())) {
+                continue;
+            }
+            ItemStack st = e.getItem();
+            boolean wanted = st.is(SCAFFOLD_ITEM) || buildItems().contains(st.getItem());
+            if (!wanted || (inv.getFreeSlot() < 0 && inv.getSlotWithRemainingSpace(st) < 0)) {
+                continue;
+            }
+            if (best == null || e.distanceToSqr(player) < best.distanceToSqr(player)) {
+                best = e;
+            }
+        }
+        pickup = best;
+        return best == null ? null : new Task(best.blockPosition(), Blocks.AIR.defaultBlockState(), false, false);
+    }
+
+    @Nullable private static Set<Item> buildItems;
+    @Nullable private static Blueprints.Blueprint buildItemsFor;
+
+    private static Set<Item> buildItems() {
+        if (buildItems == null || buildItemsFor != bp) {
+            Set<Item> out = new HashSet<>();
+            if (live != null) {
+                for (BlockState s : live.targets) {
+                    Item it = Restock.itemFor(s);
+                    if (it != Items.AIR) {
+                        out.add(it);
+                    }
+                }
+            }
+            buildItems = out;
+            buildItemsFor = bp;
+        }
+        return buildItems;
+    }
+
+    /** Done with (or giving up on) the current pickup: don't chase that item again. */
+    private static void dropPickup() {
+        if (pickup != null) {
+            ignoredDrops.add(pickup.getId());
+        }
+        pickup = null;
+        task = null;
+        retries = 0;
+        setPhase(Phase.PLAN);
+    }
+
+    // ------------------------------------------------------------------ restocking (survival)
+
+    @Nullable private static BlockPos restockChest;
+    @Nullable private static Restock restock;
+    private static final Set<BlockPos> chestsTried = new HashSet<>();
+    private static int restockTicks;
+
+    private static boolean isRestockTask(@Nullable Task t) {
+        return t != null && restockChest != null && t.pos().equals(restockChest);
+    }
+
+    /** Out of an item: head for the nearest supply chest we haven't tried this round. False if there's none. */
+    private static boolean startRestock(ClientLevel level, LocalPlayer player) {
+        if (creative || live == null) {
+            return false;
+        }
+        BlockPos best = null;
+        for (BlockPos c : net.xolt.freecam.forge.ghost.SupplyChests.all()) {
+            if (!chestsTried.contains(c) && level.isLoaded(c) && (best == null || c.distSqr(player.blockPosition()) < best.distSqr(player.blockPosition()))) {
+                best = c;
+            }
+        }
+        if (best == null) {
+            return false;
+        }
+        if (restock == null) {
+            restock = Restock.plan(live, player);
+            if (!restock.wantsAnything()) {
+                restock = null;
+                return false;
+            }
+        }
+        restockChest = best;
+        chestsTried.add(best);
+        task = new Task(best, level.getBlockState(best), false, false);
+        LOG.info("[auto-build] restocking at supply chest {}", best.toShortString());
+        notify(player, "msg.freecam.buildRestock");
+        return true;
+    }
+
+    private static void openChest(ClientLevel level, LocalPlayer player, BlockPos chest) {
+        restockTicks = 0;
+        setPhase(Phase.RESTOCK); // the click itself happens in restockTick once we've stopped sneaking
+    }
+
+    /** Right-click the chest: hand empty or holding a tool (a held block would be placed), not sneaking. */
+    private static void clickChest(LocalPlayer player, BlockPos chest) {
+        Inventory inv = player.getInventory();
+        int hand = -1;
+        for (int i = 0; i < 9 && hand < 0; i++) {
+            if (inv.getItem(i).isEmpty()) {
+                hand = i;
+            }
+        }
+        for (int i = 0; i < 9 && hand < 0; i++) {
+            if (Restock.isTool(inv.getItem(i))) {
+                hand = i;
+            }
+        }
+        if (hand >= 0) {
+            inv.selected = hand;
+        }
+        Vec3 eye = player.getEyePosition();
+        Direction face = Direction.getNearest(eye.x - (chest.getX() + 0.5), eye.y - (chest.getY() + 0.5), eye.z - (chest.getZ() + 0.5));
+        Vec3 hit = Vec3.atCenterOf(chest).add(Vec3.atLowerCornerOf(face.getNormal()).scale(0.5));
+        lookAt(player, hit);
+        MC.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, new BlockHitResult(hit, face, chest, false));
+    }
+
+    private static void restockTick(ClientLevel level, LocalPlayer player) {
+        restockTicks++;
+        lastProgressTick = ticks;
+        input.sneak = false; // sneaking + right-click places the held block instead of opening the chest
+        if (player.containerMenu == player.inventoryMenu) {
+            // stand still and un-sneak for a few ticks (the server must see us not sneaking), then click; retry
+            if (restockChest != null && restockTicks >= 4 && restockTicks % 10 == 4) {
+                clickChest(player, restockChest);
+            }
+            if (restockTicks > 50) {
+                LOG.info("[auto-build] supply chest at {} didn't open", restockChest == null ? "?" : restockChest.toShortString());
+                endRestockVisit(level, player, false);
+            }
+            return;
+        }
+        if (restockTicks % 2 == 0 && restock != null && restock.step(player)) {
+            player.closeContainer();
+            endRestockVisit(level, player, true);
+        }
+    }
+
+    private static void endRestockVisit(ClientLevel level, LocalPlayer player, boolean opened) {
+        boolean more = false;
+        for (BlockPos c : net.xolt.freecam.forge.ghost.SupplyChests.all()) {
+            more |= !chestsTried.contains(c);
+        }
+        Restock r = restock;
+        if (r != null && !r.stillWanted().isEmpty() && more) {
+            // try the next chest for what this one didn't have
+            restockChest = null;
+            task = null;
+            if (startRestock(level, player)) {
+                pendingTask = task;
+                setPhase(Phase.PLAN);
+                return;
+            }
+        }
+        if (r != null) {
+            r.finish(true);
+        }
+        restock = null;
+        restockChest = null;
+        chestsTried.clear();
+        task = null;
+        // blocks skipped for lack of an item we now carry: back on the list
+        skipped.entrySet().removeIf(e -> {
+            if (!e.getValue().startsWith("item:")) {
+                return false;
+            }
+            BlockState b = skippedBlocks.get(e.getKey());
+            if (b == null || findSlot(player.getInventory(), b.getBlock().asItem()) < 0) {
+                return false;
+            }
+            if (live != null && live.indexOf(e.getKey()) >= 0) {
+                live.idx.unskip(live.indexOf(e.getKey()));
+            }
+            return true;
+        });
+        setPhase(Phase.PLAN);
+    }
+
+    /** Re-check the index around a position right away (after we changed a block there). */
+    private static void touch(BlockPos p) {
+        if (live != null && liveCls != null) {
+            live.idx.refreshBox(p.getX(), p.getY(), p.getZ(), 1, liveCls);
+        }
+    }
     private static Direction breakFace = Direction.UP;
 
     /** Dirt we placed and still need to remove. */
@@ -155,7 +415,14 @@ public final class AutoBuilder {
             return;
         }
         bp = blueprint;
+        Restock.unavailable.clear();
+        restock = null;
+        restockChest = null;
+        chestsTried.clear();
         skipped.clear();
+        ignoredDrops.clear();
+        pickup = null;
+        lastDirtRestock = -100_000;
         skippedBlocks.clear();
         attempts.clear();
         breakCount.clear();
@@ -168,6 +435,12 @@ public final class AutoBuilder {
         retryRounds = 0;
         computeBounds();
         lastProgressTick = ticks;
+        long t0 = System.nanoTime();
+        live = new LiveIndex(blueprint.blocks);
+        liveCls = live.classifier(MC.level, RULES, skipped);
+        live.idx.refreshAll(liveCls);
+        LOG.info("[auto-build] indexed {} blocks in {} sections ({} ms)", live.idx.n, live.idx.sections().length,
+                (System.nanoTime() - t0) / 1_000_000);
         int pending = countPending(MC.level);
         if (pending == 0) {
             player.displayClientMessage(Component.translatable("msg.freecam.buildNothing"), true);
@@ -195,6 +468,11 @@ public final class AutoBuilder {
         if (MC.gameMode != null && MC.gameMode.isDestroying()) {
             MC.gameMode.stopDestroyBlock();
         }
+        if (phase == Phase.RESTOCK && MC.player != null && MC.player.containerMenu != MC.player.inventoryMenu) {
+            MC.player.closeContainer();
+        }
+        restock = null;
+        restockChest = null;
         if (player != null) {
             player.input = new KeyboardInput(MC.options);
             player.setSprinting(false);
@@ -209,9 +487,25 @@ public final class AutoBuilder {
         task = null;
         path = List.of();
         bp = null;
+        live = null;
+        liveCls = null;
     }
 
+    /** What the last build ended with (for the smoke test and the log): reason, missing items, unreachable spots. */
+    public static volatile String lastReport = "";
+
     private static void report(LocalPlayer player) {
+        StringBuilder rep = new StringBuilder();
+        rep.append("pending ").append(countPending(MC.level)).append(", skipped ").append(skipped.size())
+                .append(", scaffold left ").append(scaffolds.size()).append('\n');
+        Map<String, Integer> reasons = new LinkedHashMap<>();
+        for (Map.Entry<BlockPos, String> e : skipped.entrySet()) {
+            BlockState b = skippedBlocks.get(e.getKey());
+            reasons.merge((b == null ? "?" : b.getBlock().getName().getString()) + ": " + e.getValue(), 1, Integer::sum);
+        }
+        reasons.forEach((k, v) -> rep.append("  ").append(v).append("x ").append(k).append('\n'));
+        lastReport = rep.toString();
+        LOG.info("[auto-build] report:\n{}", lastReport);
         Map<String, Integer> missing = new LinkedHashMap<>();
         int unreachable = 0;
         for (String why : skipped.values()) {
@@ -277,16 +571,34 @@ public final class AutoBuilder {
             running = false;
             return;
         }
+        if (MC.isPaused()) {
+            return; // singleplayer paused (menu, or the window lost focus): the world is frozen, so is our clock
+        }
         // In freecam the movement keys fly the camera, so only treat them as "take over" outside it.
         if (!Freecam.isEnabled() && MC.screen == null && (MC.options.keyUp.isDown() || MC.options.keyDown.isDown()
                 || MC.options.keyLeft.isDown() || MC.options.keyRight.isDown() || MC.options.keyJump.isDown())) {
             stop("msg.freecam.buildReasonUser");
             return;
         }
-        if (player.hurtTime > lastHurtTime) {
+        if (player.hurtTime > lastHurtTime && ticks > fallOkUntil) {
+            if (lastFall > 3.0F && player.getHealth() > 8.0F) {
+                // slipped off something: not an attack - pick ourselves up and plan again from down here
+                LOG.info("[auto-build] fell {} blocks at {} (health {}), re-planning", String.format("%.1f", lastFall),
+                        player.blockPosition().toShortString(), player.getHealth());
+                lastHurtTime = player.hurtTime;
+                lastFall = 0;
+                path = List.of();
+                pendingTask = task;
+                task = null;
+                setPhase(Phase.PLAN);
+                return;
+            }
+            LOG.info("[auto-build] stopped: took damage at {} (health {}, fell {})", player.blockPosition().toShortString(),
+                    player.getHealth(), lastFall);
             stop("msg.freecam.buildReasonHurt");
             return;
         }
+        lastFall = player.fallDistance;
         lastHurtTime = player.hurtTime;
         if (player.input != input) {
             player.input = input; // Freecam (or something else) swapped it out
@@ -296,11 +608,16 @@ public final class AutoBuilder {
         if (creative && !player.onGround()) {
             ensureFlying(player); // a quick jump release/press would otherwise toggle flight off (on the ground we just walk)
         }
-        if (MC.screen != null && !Freecam.isEnabled()) {
-            return; // paused while a menu is open
+        if (MC.screen != null && !Freecam.isEnabled() && phase != Phase.RESTOCK) {
+            return; // paused while a menu is open (except the supply chest we opened ourselves)
         }
 
         ticks++;
+        if (live != null && liveCls != null) {
+            BlockPos me = player.blockPosition();
+            live.idx.refreshBox(me.getX(), me.getY() + 1, me.getZ(), 6, liveCls); // where we work
+            live.idx.refreshRolling(1500, liveCls);                                 // the rest, a slice per tick
+        }
         if (ticks % 40 == 0) {
             player.displayClientMessage(Component.translatable("msg.freecam.buildProgress", countPending(level)), true);
         }
@@ -322,6 +639,7 @@ public final class AutoBuilder {
             case PLACE -> place(level, player);
             case VERIFY -> verify(level, player);
             case BREAK -> breakBlock(level, player);
+            case RESTOCK -> restockTick(level, player);
         }
     }
 
@@ -333,15 +651,7 @@ public final class AutoBuilder {
     // ------------------------------------------------------------------ task selection
 
     private static int countPending(ClientLevel level) {
-        int n = scaffolds.size();
-        if (bp != null) {
-            for (Map.Entry<BlockPos, BlockState> e : bp.blocks.entrySet()) {
-                if (level.isLoaded(e.getKey()) && classify(level, e.getKey(), e.getValue()) != null) {
-                    n++;
-                }
-            }
-        }
-        return n;
+        return scaffolds.size() + (live == null ? 0 : live.idx.pending());
     }
 
     /** null = nothing to do here; TRUE = dig; FALSE = place. */
@@ -359,7 +669,30 @@ public final class AutoBuilder {
         if (isSecondHalf(target)) {
             return null;
         }
+        if (!empty && buried(level, pos, real, target)) {
+            return null; // solid ground already there and enclosed when finished: leave it, nobody will see it
+        }
         return empty ? Boolean.FALSE : Boolean.TRUE;
+    }
+
+    /**
+     * A full block that will be surrounded by full blocks on all six sides once the build is done (foundations
+     * set into a slope, the core of a thick wall) and is already solid ground: swapping it gains nothing.
+     */
+    private static boolean buried(ClientLevel level, BlockPos pos, BlockState real, BlockState target) {
+        if (!real.isCollisionShapeFullBlock(level, pos) || !target.isCollisionShapeFullBlock(level, pos)
+                || real.hasBlockEntity()) {
+            return false;
+        }
+        for (Direction d : Direction.values()) {
+            BlockPos n = pos.relative(d);
+            BlockState want = bp == null ? null : bp.blocks.get(n);
+            BlockState there = want != null ? want : level.getBlockState(n);
+            if (!there.isCollisionShapeFullBlock(level, n)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isSecondHalf(BlockState s) {
@@ -384,61 +717,82 @@ public final class AutoBuilder {
                 return new Task(s, SCAFFOLD_STATE, false, true);
             }
 
+            // 1b. Eager clean-up: scaffolding we can reach that nothing nearby still needs comes down now, before we
+            //     leave (left until the end, it can get sealed inside the finished build).
+            Task cleanup = eagerScaffoldCleanup(level, player);
+            if (cleanup != null) {
+                return cleanup;
+            }
+
+            // 1c. Pick up what we dropped (broken scaffolding especially - otherwise the dirt runs out on big builds).
+            Task fetch = pickupTask(level, player);
+            if (fetch != null) {
+                return fetch;
+            }
+
             // 2. Blueprint work: digs first (top-down), then supported placements (bottom-up, nearest).
+            //    Uses the index's cached statuses - no world lookups per blueprint block.
             Task best = null, floating = null, waiting = null;
-            double bestScore = Double.MAX_VALUE, floatScore = Double.MAX_VALUE;
             Vec3 me = player.position();
             int bandMin = mode == BuildMode.BANDS ? lowestPlaceLayer(level) : 0;
-            for (Map.Entry<BlockPos, BlockState> e : bp.blocks.entrySet()) {
-                BlockPos pos = e.getKey();
-                if (skipped.containsKey(pos) || !level.isLoaded(pos)) {
-                    continue;
-                }
-                Boolean dig = classify(level, pos, e.getValue());
-                if (dig == null) {
-                    continue;
-                }
-                if (dig && level.getBlockState(pos).getDestroySpeed(level, pos) < 0) {
-                    markSkipped(pos, e.getValue(), "unbreakable"); // unbreakable
-                    continue;
-                }
+            final double[] bestScore = {Double.MAX_VALUE};
+            final int[] bestI = {-1};
+            final boolean relaxedNow = relaxed();
+            live.idx.forEachPending(PLACE_DIG, i -> {
+                BlockPos pos = live.positions[i];
+                boolean dig = live.idx.status[i] == BuildIndex.DIG;
                 double dist = pos.distToCenterSqr(me);
-                if (!dig && !PlacementPlanner.hasSupport(level, pos)) {
-                    double fs = pos.getY() * 10_000.0 + dist;
-                    if (fs < floatScore) {
-                        floatScore = fs;
-                        floating = new Task(pos.immutable(), e.getValue(), false, false);
-                    }
-                    continue;
-                }
-                if (!dig && !ready(level, pos, e.getValue())) {
-                    // Touches something, but not what it hangs on (ladder before its wall, torch before
-                    // its block): wait until that's built.
-                    if (waiting == null) {
-                        waiting = new Task(pos.immutable(), e.getValue(), false, false);
-                    }
-                    continue;
-                }
                 double score;
-                if (relaxed()) {
-                    // Stuck recently: nearest job of any layer (digs still first).
+                if (relaxedNow) {
                     score = dig ? Math.sqrt(dist) : 1e9 + Math.sqrt(dist);
                 } else if (mode == BuildMode.AREAS) {
-                    // Finish the nearest area (8x8 columns) bottom-up before moving on.
                     double rank = areaRank(pos, me) * 1e6;
                     score = dig ? rank - pos.getY() * 1000.0 + dist : 1e12 + rank + pos.getY() * 1000.0 + dist;
                 } else if (mode == BuildMode.BANDS && !dig) {
-                    // Anything in the 3-layer band, nearest first (slight preference for lower).
                     if (pos.getY() > bandMin + BAND - 1) {
-                        continue;
+                        return;
                     }
                     score = 1e9 + (pos.getY() - bandMin) * 3.0 + Math.sqrt(dist);
                 } else {
                     score = dig ? (-pos.getY() * 10_000.0) + dist : 1e9 + pos.getY() * 10_000.0 + dist;
                 }
-                if (score < bestScore) {
-                    bestScore = score;
-                    best = new Task(pos.immutable(), e.getValue(), dig, false);
+                if (score < bestScore[0]) {
+                    bestScore[0] = score;
+                    bestI[0] = i;
+                }
+            });
+            if (bestI[0] >= 0) {
+                int i = bestI[0];
+                // the cache can lag a tick behind: confirm against the world before committing
+                Boolean d = classify(level, live.positions[i], live.targets[i]);
+                if (d == null || (!d && !ready(level, live.positions[i], live.targets[i])
+                        && !GhostBlocks.needsToggle(level.getBlockState(live.positions[i]), live.targets[i]))) {
+                    touch(live.positions[i]);
+                    continue;
+                }
+                best = new Task(live.positions[i], live.targets[i], d, false);
+            }
+            if (best == null) {
+                // Nothing placeable right now: look at blocks that are waiting (floating, or missing what they hang on).
+                final double[] fs = {Double.MAX_VALUE};
+                final int[] fl = {-1}, wt = {-1};
+                live.idx.forEachPending(BuildIndex.mask(BuildIndex.WAIT), i -> {
+                    BlockPos pos = live.positions[i];
+                    if (!PlacementPlanner.hasSupport(level, pos)) {
+                        double f = pos.getY() * 10_000.0 + pos.distToCenterSqr(me);
+                        if (f < fs[0]) {
+                            fs[0] = f;
+                            fl[0] = i;
+                        }
+                    } else if (wt[0] < 0) {
+                        wt[0] = i;
+                    }
+                });
+                if (fl[0] >= 0) {
+                    floating = new Task(live.positions[fl[0]], live.targets[fl[0]], false, false);
+                }
+                if (wt[0] >= 0) {
+                    waiting = new Task(live.positions[wt[0]], live.targets[wt[0]], false, false);
                 }
             }
             if (best != null) {
@@ -620,7 +974,15 @@ public final class AutoBuilder {
         if (task == null) {
             if (!skipped.isEmpty() && progressSinceRetryRound && retryRounds < 3) {
                 // New blocks may have made skipped spots reachable/placeable - give them another go.
-                skipped.entrySet().removeIf(e -> !e.getValue().startsWith("item:"));
+                skipped.entrySet().removeIf(e -> {
+                    if (e.getValue().startsWith("item:")) {
+                        return false;
+                    }
+                    if (live != null && live.indexOf(e.getKey()) >= 0) {
+                        live.idx.unskip(live.indexOf(e.getKey()));
+                    }
+                    return true;
+                });
                 retryRounds++;
                 progressSinceRetryRound = false;
                 return;
@@ -629,47 +991,69 @@ public final class AutoBuilder {
             return;
         }
 
-        if (!task.dig() && !isToggle(level, task)) {
+        if (!task.dig() && !isToggle(level, task) && !isRestockTask(task) && !isPickupTask(task)) {
             Item item = task.target().getBlock().asItem();
             if (item == Items.AIR) {
                 markSkipped(task.pos(), task.target(), "block has no item form");
                 return;
             }
             if (!creative && findSlot(player.getInventory(), item) < 0) {
-                markSkipped(task.pos(), task.target(), "item:" + item.getDescription().getString());
-                return;
+                Task wanted = task;
+                if (Restock.unavailable.contains(item) || !startRestock(level, player)) {
+                    task = wanted;
+                    markSkipped(wanted.pos(), wanted.target(), "item:" + item.getDescription().getString());
+                    return;
+                }
+                // task is now the supply chest: plan the walk there below
             }
         }
         if (creative) {
             planFlying(level, player);
             return;
         }
+        // Scaffold dirt running low: top it up at a supply chest before it strands us somewhere high.
+        if (!isRestockTask(task) && !isPickupTask(task) && restock == null
+                && player.getInventory().countItem(SCAFFOLD_ITEM) < 24 && !Restock.unavailable.contains(SCAFFOLD_ITEM)
+                && ticks - lastDirtRestock > 1200) {
+            Task wanted = task;
+            lastDirtRestock = ticks;
+            if (startRestock(level, player)) {
+                LOG.info("[auto-build] low on scaffold dirt - restocking");
+            } else {
+                task = wanted;
+            }
+        }
+        // Allow a short fall (a heart or so) only when healthy; it costs a lot, so it's the last way down.
+        PathFinder.maxDrop = player.getHealth() >= 14 ? 5 : 3;
 
         Task t = task;
+        boolean fetching = isPickupTask(t);
         BlockPos start = BlockPos.containing(player.getX(), player.getY() + 0.5, player.getZ());
         Set<BlockPos> avoid = new HashSet<>();
-        if (!t.dig()) {
+        if (!t.dig() && !fetching) {
             avoid.add(t.pos());
         }
         double r = reach(player) - 0.4;
         Vec3 center = Vec3.atCenterOf(t.pos());
-        int dirt = player.getInventory().countItem(SCAFFOLD_ITEM);
+        int dirt = fetching ? 0 : player.getInventory().countItem(SCAFFOLD_ITEM); // don't build to fetch
         if (!t.dig() && t.target().is(Blocks.DIRT)) {
             dirt--; // keep one for the job itself
         }
         PathFinder.Scaffold scaffold = dirt > 0 ? new PathFinder.Scaffold(dirt, bp.blocks.keySet()) : null;
         // A block with nothing to place against: we must end up standing on a scaffold block that touches it
         // (e.g. the top of a dirt pillar right beside it).
-        boolean floating = !t.dig() && !PlacementPlanner.hasSupport(level, t.pos());
-        java.util.function.BiPredicate<BlockPos, Boolean> goal =
-                (feet, plannedSupport) -> PathFinder.clear(level, feet) && canWorkFrom(level, feet, t, player)
+        boolean floating = !fetching && !t.dig() && !PlacementPlanner.hasSupport(level, t.pos());
+        java.util.function.BiPredicate<BlockPos, Boolean> goal = fetching
+                ? (feet, ps) -> PathFinder.clear(level, feet) && Math.abs(feet.getX() - t.pos().getX()) <= 1
+                        && Math.abs(feet.getZ() - t.pos().getZ()) <= 1 && Math.abs(feet.getY() - t.pos().getY()) <= 1
+                : (feet, plannedSupport) -> PathFinder.clear(level, feet) && canWorkFrom(level, feet, t, player)
                         && (!floating || (feet.below().distManhattan(t.pos()) == 1
                         && (plannedSupport || PlacementPlanner.isSupport(level.getBlockState(feet.below())))))
                         && (t.dig() || floating || !wouldWallInFrom(level, feet, t.pos(), false));
         java.util.function.ToDoubleFunction<BlockPos> h = feet -> Math.max(0, eyeAt(feet, player).distanceTo(center) - r);
         PathFinder.Result found = null;
         // Bands: head for the standing spot that reaches the most of the band, not just "near this block".
-        Set<BlockPos> spots = mode == BuildMode.BANDS && !t.dig() && !floating ? bestSpots(level, player, t, false) : Set.of();
+        Set<BlockPos> spots = mode == BuildMode.BANDS && !t.dig() && !floating && !fetching ? bestSpots(level, player, t, false) : Set.of();
         if (!spots.isEmpty()) {
             found = PathFinder.find(level, start, (feet, ps) -> spots.contains(feet) && goal.test(feet, ps), h, avoid, scaffold, 1.1);
             if (found != null && found.partial()) {
@@ -678,6 +1062,10 @@ public final class AutoBuilder {
         }
         if (found == null) {
             found = PathFinder.find(level, start, goal, h, avoid, scaffold, floating ? 3.0 : 1.1);
+        }
+        if (found == null && fetching) {
+            dropPickup();
+            return;
         }
         if (found == null) {
             // Boxed in (e.g. finished an attic from the inside): allow breaking through our own blocks.
@@ -693,7 +1081,7 @@ public final class AutoBuilder {
                 notify(player, "msg.freecam.buildBreakThrough");
             }
         }
-        LOG.info("[auto-build] {} {} at {} from {} (dist {}, dirt {}): {}", t.dig() ? "dig" : "place",
+        LOG.info("[auto-build] {} {} at {} from {} (dist {}, dirt {}): {}", fetching ? "pick up" : t.dig() ? "dig" : "place",
                 t.target().getBlock().getName().getString(), t.pos().toShortString(), start.toShortString(),
                 (int) player.position().distanceTo(center), dirt,
                 found == null ? "NO PATH" : (found.partial() ? "partial " : "path ") + found.steps().size() + " steps");
@@ -945,6 +1333,11 @@ public final class AutoBuilder {
         if (last && horiz < 0.6) {
             sneak = true; // creep the last bit so we stop centred on the block (our body must not overlap the next placement)
         }
+        // High and narrow (bridge decks, wall tops, roofs): sneak, which vanilla stops at edges, and never sprint.
+        BlockPos from = previousFeet();
+        if (!creative && wp.getY() >= from.getY() && (nearDrop(level, from) || nearDrop(level, wp))) {
+            sneak = true;
+        }
         input.sneak = sneak;
         // Sprint on longer stretches of plain walking.
         boolean longWalk = path.size() - pathIdx > 3 && !sneak && !player.onClimbable() && !player.isInWater();
@@ -964,6 +1357,9 @@ public final class AutoBuilder {
             }
         }
         openDoorAhead(level, player, wp);
+        if (previousFeet().getY() - wp.getY() > 3) {
+            fallOkUntil = ticks + 60; // a planned drop of 4-5: its fall damage isn't an attack
+        }
 
         // Stuck detection: if we haven't moved much in 1.5s, re-plan; give up after a few tries.
         if (++stuckTicks >= 30) {
@@ -977,6 +1373,24 @@ public final class AutoBuilder {
             stuckTicks = 0;
             stuckCheckPos = player.position();
         }
+    }
+
+    /** A drop of 4 or more right beside these feet (falling off would hurt). */
+    private static boolean nearDrop(ClientLevel level, BlockPos feet) {
+        for (Direction d : Direction.Plane.HORIZONTAL) {
+            BlockPos n = feet.relative(d);
+            if (!PathFinder.passable(level, n) || !PathFinder.passable(level, n.below())) {
+                continue; // wall, or floor at our level
+            }
+            boolean deep = true;
+            for (int k = 2; k <= 4 && deep; k++) {
+                deep = PathFinder.passable(level, n.below(k));
+            }
+            if (deep) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Break whatever of ours is in the way (head first, then feet), then step through. */
@@ -1018,12 +1432,13 @@ public final class AutoBuilder {
     private static Set<BlockPos> breakableNear(ClientLevel level, LocalPlayer player) {
         Set<BlockPos> out = new HashSet<>();
         BlockPos me = player.blockPosition();
-        for (BlockPos p : bp.blocks.keySet()) {
+        live.idx.forEachNear(me.getX(), me.getY(), me.getZ(), 24, BuildIndex.mask(BuildIndex.DONE, BuildIndex.DIG), i -> {
+            BlockPos p = live.positions[i];
             if (p.distManhattan(me) <= 24 && breakCount.getOrDefault(p, 0) < MAX_BREAKS_PER_SPOT
                     && !GhostBlocks.isEmpty(level.getBlockState(p))) {
                 out.add(p);
             }
-        }
+        });
         for (BlockPos p : scaffolds) {
             if (p.distManhattan(me) <= 24) {
                 out.add(p);
@@ -1176,6 +1591,12 @@ public final class AutoBuilder {
     }
 
     private static boolean stillPending(ClientLevel level, Task t) {
+        if (isRestockTask(t)) {
+            return true;
+        }
+        if (isPickupTask(t)) {
+            return pickup != null && pickup.isAlive();
+        }
         if (t.scaffold()) {
             return t.dig() ? !GhostBlocks.isEmpty(level.getBlockState(t.pos())) : GhostBlocks.isEmpty(level.getBlockState(t.pos()));
         }
@@ -1241,6 +1662,14 @@ public final class AutoBuilder {
             return;
         }
 
+        if (isRestockTask(t)) {
+            openChest(level, player, t.pos());
+            return;
+        }
+        if (isPickupTask(t)) {
+            dropPickup(); // walked over it (or it can't be picked up from here) - either way, move on
+            return;
+        }
         if (t.dig()) {
             selectBestTool(player, level.getBlockState(t.pos()));
             Vec3 eye = player.getEyePosition();
@@ -1321,6 +1750,7 @@ public final class AutoBuilder {
             return;
         }
         use(player, plan.hit());
+        touch(t.pos());
         lastClickTick = ticks;
         lastProgressTick = ticks;
         // Don't wait for the server: the client shows the block immediately. If the server rolls
@@ -1382,6 +1812,9 @@ public final class AutoBuilder {
     }
 
     private static void done() {
+        if (task != null) {
+            touch(task.pos());
+        }
         lastProgressTick = ticks;
         retries = 0;
         progressSinceRetryRound = true;
@@ -1434,86 +1867,83 @@ public final class AutoBuilder {
             return null; // let the planner walk us to the chain
         }
 
-        boolean anyDig = false;
-        int maxDigY = Integer.MIN_VALUE, minPlaceY = Integer.MAX_VALUE;
+        // Build-order limits, from the index (global, no world lookups): the highest dig layer and the
+        // lowest placeable layer of the whole build; per-area lowest layers for the Areas mode.
+        int maxDigY = live.idx.highestDigY();
+        boolean anyDig = maxDigY != Integer.MIN_VALUE;
+        int minPlaceY = live.idx.lowestPlaceY();
+        int rr = (int) Math.ceil(r) + 1;
         Map<Long, Integer> areaMinY = new HashMap<>();
-        for (Map.Entry<BlockPos, BlockState> e : bp.blocks.entrySet()) {
-            BlockPos pos = e.getKey();
-            if (skipped.containsKey(pos) || !level.isLoaded(pos)) {
-                continue;
-            }
-            Boolean dig = classify(level, pos, e.getValue());
-            if (dig == null) {
-                continue;
-            }
-            if (dig) {
-                anyDig = true;
-                maxDigY = Math.max(maxDigY, pos.getY());
-            } else if (ready(level, pos, e.getValue())) {
-                minPlaceY = Math.min(minPlaceY, pos.getY());
-                areaMinY.merge(areaOf(pos), pos.getY(), Math::min);
-            }
+        if (mode == BuildMode.AREAS) {
+            live.idx.forEachNear(feet.getX(), feet.getY(), feet.getZ(), 16, BuildIndex.mask(BuildIndex.PLACE),
+                    i -> areaMinY.merge(areaOf(live.positions[i]), live.positions[i].getY(), Math::min));
         }
 
-        Task best = null;
-        double bestScore = Double.MAX_VALUE;
-        for (Map.Entry<BlockPos, BlockState> e : bp.blocks.entrySet()) {
-            BlockPos pos = e.getKey();
-            if (skipped.containsKey(pos) || pos.equals(feet) || pos.equals(feet.above())) {
-                continue;
+        final Task[] best = {null};
+        final double[] bestScore = {Double.MAX_VALUE};
+        final boolean relax = relaxed();
+        final int fMaxDig = maxDigY, fMinPlace = minPlaceY;
+        final boolean fAnyDig = anyDig;
+        live.idx.forEachNear(feet.getX(), feet.getY() + 1, feet.getZ(), rr, PLACE_DIG, i -> {
+            BlockPos pos = live.positions[i];
+            BlockState target = live.targets[i];
+            if (pos.equals(feet) || pos.equals(feet.above())) {
+                return;
             }
             double dist = eye.distanceTo(Vec3.atCenterOf(pos));
-            if (dist > r || !level.isLoaded(pos)) {
-                continue;
+            if (dist > r) {
+                return;
             }
-            Boolean dig = classify(level, pos, e.getValue());
-            if (dig == null) {
-                continue;
-            }
+            boolean dig = live.idx.status[i] == BuildIndex.DIG;
             double score;
             if (dig) {
-                if (pos.equals(feet.below()) || level.getBlockState(pos).getDestroySpeed(level, pos) < 0) {
-                    continue;
+                if (pos.equals(feet.below())) {
+                    return;
                 }
-                boolean relax = relaxed();
-                if (!relax && mode == BuildMode.LAYERS && pos.getY() != maxDigY) {
-                    continue;
+                if (!relax && mode == BuildMode.LAYERS && pos.getY() != fMaxDig) {
+                    return;
                 }
-                if (!relax && mode == BuildMode.BANDS && pos.getY() < maxDigY - (BAND - 1)) {
-                    continue;
+                if (!relax && mode == BuildMode.BANDS && pos.getY() < fMaxDig - (BAND - 1)) {
+                    return;
                 }
                 score = -pos.getY() * 1000.0 + dist;
             } else {
-                if (anyDig || !ready(level, pos, e.getValue())) {
-                    continue;
+                if (fAnyDig) {
+                    return;
                 }
-                if (relaxed()) {
+                if (relax) {
                     // stuck recently: any reachable, supported block is fair game (still lowest first)
                 } else if (mode == BuildMode.BANDS) {
-                    if (pos.getY() > minPlaceY + BAND - 1) {
-                        continue;
+                    if (pos.getY() > fMinPlace + BAND - 1) {
+                        return;
                     }
                 } else {
-                    int layer = mode == BuildMode.LAYERS ? minPlaceY : areaMinY.getOrDefault(areaOf(pos), pos.getY());
+                    int layer = mode == BuildMode.LAYERS ? fMinPlace : areaMinY.getOrDefault(areaOf(pos), pos.getY());
                     if (pos.getY() != layer) {
-                        continue;
+                        return;
                     }
                 }
-                boolean toggle = GhostBlocks.needsToggle(level.getBlockState(pos), e.getValue());
-                if (!toggle && !creative && findSlot(player.getInventory(), e.getValue().getBlock().asItem()) < 0) {
-                    continue; // the planner will report it as missing
+                boolean toggle = GhostBlocks.needsToggle(level.getBlockState(pos), target);
+                if (!toggle && !creative && findSlot(player.getInventory(), target.getBlock().asItem()) < 0) {
+                    return; // the planner will report it as missing
                 }
                 if (!toggle && wouldWallIn(level, player, pos)) {
-                    continue; // place it later, from somewhere else
+                    return; // place it later, from somewhere else
                 }
                 score = pos.getY() * 1000.0 + dist;
             }
-            if (score < bestScore) {
-                bestScore = score;
-                best = new Task(pos.immutable(), e.getValue(), dig, false);
+            if (score < bestScore[0]) {
+                // confirm against the world (the cache can be a tick behind)
+                Boolean d = classify(level, pos, target);
+                if (d == null || d != dig || (!dig && !ready(level, pos, target)
+                        && !GhostBlocks.needsToggle(level.getBlockState(pos), target))) {
+                    return;
+                }
+                bestScore[0] = score;
+                best[0] = new Task(pos, target, dig, false);
             }
-        }
-        return best;
+        });
+        return best[0];
     }
 
     // ------------------------------------------------------------------ build mode
@@ -1539,16 +1969,13 @@ public final class AutoBuilder {
         int bandMin = lowestPlaceLayer(level);
         double r = reach(player) - 0.4;
         List<BlockPos> band = new ArrayList<>();
-        for (Map.Entry<BlockPos, BlockState> e : bp.blocks.entrySet()) {
-            BlockPos p = e.getKey();
-            if (p.getY() < bandMin || p.getY() > bandMin + BAND - 1 || p.distManhattan(t.pos()) > 12
-                    || skipped.containsKey(p) || !level.isLoaded(p)) {
-                continue;
-            }
-            if (Boolean.FALSE.equals(classify(level, p, e.getValue()))) {
-                band.add(p);
-            }
-        }
+        live.idx.forEachNear(t.pos().getX(), t.pos().getY(), t.pos().getZ(), 12,
+                BuildIndex.mask(BuildIndex.PLACE, BuildIndex.WAIT), i -> {
+                    BlockPos p = live.positions[i];
+                    if (p.getY() >= bandMin && p.getY() <= bandMin + BAND - 1 && p.distManhattan(t.pos()) <= 12) {
+                        band.add(p);
+                    }
+                });
         if (band.size() < 2) {
             return Set.of();
         }
@@ -1600,16 +2027,7 @@ public final class AutoBuilder {
 
     /** Lowest layer that has a placeable (supported) block left - the bottom of the band. */
     private static int lowestPlaceLayer(ClientLevel level) {
-        int min = Integer.MAX_VALUE;
-        for (Map.Entry<BlockPos, BlockState> e : bp.blocks.entrySet()) {
-            BlockPos pos = e.getKey();
-            if (pos.getY() >= min || skipped.containsKey(pos) || !level.isLoaded(pos)) {
-                continue;
-            }
-            if (Boolean.FALSE.equals(classify(level, pos, e.getValue())) && ready(level, pos, e.getValue())) {
-                min = pos.getY();
-            }
-        }
+        int min = live == null ? Integer.MAX_VALUE : live.idx.lowestPlaceY();
         return min == Integer.MAX_VALUE ? 0 : min;
     }
 
@@ -1697,19 +2115,12 @@ public final class AutoBuilder {
         List<BlockPos> work = new ArrayList<>();
         if (!roomy) {
             double r = reach(MC.player) - 0.4;
-            for (Map.Entry<BlockPos, BlockState> e : bp.blocks.entrySet()) {
-                BlockPos p = e.getKey();
-                if (p.distManhattan(feet) > 13 || skipped.containsKey(p) || !level.isLoaded(p)
-                        || classify(level, p, e.getValue()) == null) {
-                    continue;
-                }
-                if (reachableFrom(region, p, r)) {
+            live.idx.forEachNear(feet.getX(), feet.getY(), feet.getZ(), 13, PENDING, i -> {
+                BlockPos p = live.positions[i];
+                if (work.size() < 80 && p.distManhattan(feet) <= 13 && reachableFrom(region, p, r)) {
                     work.add(p);
-                    if (work.size() >= 80) {
-                        break;
-                    }
                 }
-            }
+            });
         }
         c = new Before(feet.immutable(), ticks, escapes, work);
         beforeCache = c;
@@ -1777,11 +2188,21 @@ public final class AutoBuilder {
 
     private static void markSkipped(BlockPos pos, BlockState target, String why) {
         skipped.put(pos.immutable(), why);
+        if (live != null) {
+            int i = live.indexOf(pos);
+            if (i >= 0) {
+                live.idx.skip(i);
+            }
+        }
         skippedBlocks.put(pos.immutable(), target);
         LOG.info("[auto-build] skipped {} at {}: {}", target.getBlock().getName().getString(), pos.toShortString(), why);
     }
 
     private static void skip(String why) {
+        if (isPickupTask(task)) {
+            dropPickup();
+            return;
+        }
         if (task != null) {
             markSkipped(task.pos(), task.target(), why);
             if (task.scaffold() && !task.dig()) {

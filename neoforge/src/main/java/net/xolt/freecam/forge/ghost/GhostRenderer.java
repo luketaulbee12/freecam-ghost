@@ -15,6 +15,7 @@ import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.Direction;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.block.Block;
@@ -29,6 +30,9 @@ import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -72,7 +76,7 @@ public final class GhostRenderer {
             // Every other visible blueprint is drawn as an overlay (the one being edited is live in the world).
             for (Blueprints.Blueprint bp : Blueprints.all()) {
                 if (bp != editing && bp.visible() && !bp.blocks.isEmpty()) {
-                    renderBlueprint(level, pose, buffers, cam, frustum, bp.blocks);
+                    renderBlueprint(level, pose, buffers, cam, frustum, bp);
                 }
             }
             net.xolt.freecam.forge.ghost.builder.AutoBuilder.renderDebug(pose, buffers);
@@ -91,17 +95,64 @@ public final class GhostRenderer {
         return pos.distToCenterSqr(cam) < MAX_DIST * MAX_DIST && frustum.isVisible(new AABB(pos));
     }
 
+    /** Most ghost blocks drawn per frame (nearest sections first), so a 1M-block blueprint can't stall rendering. */
+    private static final int FRAME_BUDGET = 60_000;
+
+    /** A blueprint's entries grouped by 16x16x16 section; rebuilt only when the blueprint changes. */
+    private static final class Sections {
+        int version = -1, size = -1;
+        final Map<Long, List<BlockPos>> bySection = new HashMap<>();
+    }
+
+    private static final Map<Blueprints.Blueprint, Sections> SECTIONS = new java.util.WeakHashMap<>();
+
+    private static Sections sectionsOf(Blueprints.Blueprint bp) {
+        Sections s = SECTIONS.computeIfAbsent(bp, b -> new Sections());
+        if (s.version != bp.version() || s.size != bp.blocks.size()) {
+            s.bySection.clear();
+            for (BlockPos p : bp.blocks.keySet()) {
+                s.bySection.computeIfAbsent(SectionPos.asLong(p), k -> new ArrayList<>()).add(p);
+            }
+            s.version = bp.version();
+            s.size = bp.blocks.size();
+        }
+        return s;
+    }
+
     private static void renderBlueprint(ClientLevel level, PoseStack pose, MultiBufferSource buffers, Vec3 cam, Frustum frustum,
-                                        Map<BlockPos, BlockState> blueprint) {
+                                        Blueprints.Blueprint bp) {
         VertexConsumer blocks = buffers.getBuffer(Sheets.translucentCullBlockSheet());
         BlockColors colors = MC.getBlockColors();
+        Map<BlockPos, BlockState> blueprint = bp.blocks;
 
-        for (Map.Entry<BlockPos, BlockState> e : blueprint.entrySet()) {
-            BlockPos pos = e.getKey();
-            BlockState target = e.getValue();
-            if (!inView(pos, cam, frustum)) {
+        // Only sections within range and in view; nearest first, up to the frame budget.
+        List<Map.Entry<Long, List<BlockPos>>> visible = new ArrayList<>();
+        for (Map.Entry<Long, List<BlockPos>> e : sectionsOf(bp).bySection.entrySet()) {
+            long k = e.getKey();
+            double x0 = SectionPos.x(k) << 4, y0 = SectionPos.y(k) << 4, z0 = SectionPos.z(k) << 4;
+            double cx = x0 + 8 - cam.x, cy = y0 + 8 - cam.y, cz = z0 + 8 - cam.z;
+            if (cx * cx + cy * cy + cz * cz > (MAX_DIST + 14) * (MAX_DIST + 14)
+                    || !frustum.isVisible(new AABB(x0, y0, z0, x0 + 16, y0 + 16, z0 + 16))) {
                 continue;
             }
+            visible.add(e);
+        }
+        visible.sort(java.util.Comparator.comparingDouble(e -> {
+            long k = e.getKey();
+            double cx = (SectionPos.x(k) << 4) + 8 - cam.x, cy = (SectionPos.y(k) << 4) + 8 - cam.y, cz = (SectionPos.z(k) << 4) + 8 - cam.z;
+            return cx * cx + cy * cy + cz * cz;
+        }));
+        int drawn = 0;
+        for (Map.Entry<Long, List<BlockPos>> sec : visible) {
+          if (drawn >= FRAME_BUDGET) {
+              break;
+          }
+          for (BlockPos pos : sec.getValue()) {
+            BlockState target = blueprint.get(pos);
+            if (target == null || !inView(pos, cam, frustum)) {
+                continue;
+            }
+            drawn++;
             BlockState real = level.getBlockState(pos);
 
             if (target.isAir()) {
@@ -124,6 +175,7 @@ public final class GhostRenderer {
             if (!real.isAir() && !real.canBeReplaced()) {
                 box(pose, buffers, pos, 0.004, 1.0F, 0.15F, 0.15F, 1.0F); // something must be dug first
             }
+          }
         }
     }
 
