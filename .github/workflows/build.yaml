@@ -59,15 +59,6 @@ jobs:
           path: build/libs
           retention-days: 30
           if-no-files-found: error
-      - name: Upload Fabric build
-        uses: actions/upload-artifact@v4
-        with:
-          name: freecam-fabric-${{ steps.data.outputs.name_suffix }}.jar
-          path: |
-            build/libs/*-fabric-*.jar
-            !**-modrinth-*.jar
-          retention-days: 90
-          if-no-files-found: error
       - name: Upload Forge build
         uses: actions/upload-artifact@v4
         with:
